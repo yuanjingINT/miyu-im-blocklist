@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+"""回复黑名单：名单上的人在群里不被回复。
+
+两层：
+1. 写进群卡的额外提示词（cards.save_one）：告诉 AI 名单上的人一律 skip_reply。
+   名单变了就重写这一段，关掉就把这一段删掉。
+2. 兜底：盯着 im 的记录库，名单上的人说完话的 window_seconds 秒内，机器人发的消息
+   当成对他的回复，直接 delete_msg 撤回。
+
+协议：JSON-RPC 2.0，一行一条，走 stdin/stdout（核心拉起的扩展）。
+"""
+import json
+import os
+import re
+import socket
+import sqlite3
+import sys
+import threading
+import time
+
+VERSION = "0.1.0"
+PKG = "im-blocklist"
+STATE_DIR = os.environ.get("MIYU_STATE_DIR") or "/tmp/im-blocklist-state"
+os.makedirs(STATE_DIR, exist_ok=True)
+MIYU_HOME = os.path.expanduser(os.environ.get("MIYU_HOME") or "~/.miyu")
+DB_PATH = os.environ.get("BLOCKLIST_DB") or os.path.join(MIYU_HOME, "var/lib/im/records.db")
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+
+DEFAULTS = {
+    "enabled": True,
+    "people": ["994368752:3278183260"],
+    "recall_replies": True,
+    "window_seconds": 20,
+}
+SETTINGS = {}
+STATE = {"last_id": None, "last_user": {}, "recent": []}
+_LOCK = threading.Lock()
+
+_send_lock = threading.Lock()
+_seq = 0
+_replies = {}
+_reply_cond = threading.Condition()
+
+BLOCK_START = "<reply-blocklist>"
+BLOCK_END = "</reply-blocklist>"
+BLOCK_RE = re.compile(r"<reply-blocklist>.*?</reply-blocklist>\s*", re.S)
+
+
+def send(obj):
+    with _send_lock:
+        try:
+            sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            sys.stdout.flush()
+        except (BrokenPipeError, OSError):
+            os._exit(0)
+
+
+def nid(prefix="e"):
+    global _seq
+    _seq += 1
+    return "%s%d" % (prefix, _seq)
+
+
+def log(line):
+    sys.stderr.write(time.strftime("%H:%M:%S ") + line + "\n")
+    sys.stderr.flush()
+
+
+def cfg(key):
+    return SETTINGS.get(PKG + "." + key, DEFAULTS.get(key))
+
+
+def call_core(method, params, timeout=20):
+    cid = nid("c")
+    with _reply_cond:
+        send({"jsonrpc": "2.0", "id": cid, "method": method, "params": params})
+        deadline = time.monotonic() + timeout
+        while cid not in _replies:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None, {"message": "timeout"}
+            _reply_cond.wait(left)
+        m = _replies.pop(cid)
+    if "error" in m:
+        return None, m["error"]
+    return m.get("result"), None
+
+
+def call_im(method, params, timeout=20):
+    """调 im 的宿主方法（cards.get / cards.save_one）。
+
+    扩展自己的通道只许调自己，所以照终端那台机器的样子，另外开一条
+    本机 head 连接（~/.miyu/run/socket + token）来调 im。
+    """
+    try:
+        sock_path = open(os.path.expanduser("~/.miyu/run/socket")).read().strip()
+        token = open(os.path.expanduser("~/.miyu/run/token")).read().strip()
+    except OSError as exc:
+        return None, {"message": "no core socket: %r" % (exc,)}
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(timeout)
+    try:
+        s.connect(sock_path)
+        f = s.makefile("rw")
+        f.write(json.dumps({"jsonrpc": "2.0", "id": "h1", "method": "hello",
+                            "params": {"protocol": [1, 1],
+                                       "head": {"kind": "dm", "version": "0.1"},
+                                       "token": token, "caps": {}}}) + "\n")
+        f.flush()
+        while True:
+            line = f.readline()
+            if not line:
+                return None, {"message": "core closed"}
+            m = json.loads(line)
+            if m.get("id") == "h1":
+                if "error" in m:
+                    return None, m["error"]
+                break
+        f.write(json.dumps({"jsonrpc": "2.0", "id": "c1", "method": "package.call",
+                            "params": {"package": "im", "method": method,
+                                       "params": params}}) + "\n")
+        f.flush()
+        while True:
+            line = f.readline()
+            if not line:
+                return None, {"message": "core closed"}
+            m = json.loads(line)
+            if m.get("id") == "c1":
+                if "error" in m:
+                    return None, m["error"]
+                return m.get("result"), None
+    except OSError as exc:
+        return None, {"message": "core socket: %r" % (exc,)}
+    finally:
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+def recall(platform, gid, msg):
+    result, err = call_core("bus.call", {
+        "name": "chat", "method": "action",
+        "params": {"action": "delete_msg", "params": {"message_id": int(msg)},
+                   "platform": platform},
+    })
+    return err is None
+
+
+# ---- 名单 ------------------------------------------------------------------
+def parse_people():
+    """交回 {群号: {QQ号, ...}}，只写 QQ 号的进 '*'。"""
+    table = {}
+    for item in cfg("people") or []:
+        text = str(item).strip()
+        if not text:
+            continue
+        if ":" in text:
+            gid, uid = text.split(":", 1)
+        else:
+            gid, uid = "*", text
+        gid, uid = gid.strip(), uid.strip().replace("qq:", "")
+        if not uid:
+            continue
+        table.setdefault(gid, set()).add(uid)
+    return table
+
+
+def people_of(table, gid):
+    return table.get(str(gid), set()) | table.get("*", set())
+
+
+def block_text(uids):
+    if not uids:
+        return ""
+    who = "、".join("QQ " + uid for uid in sorted(uids))
+    return (BLOCK_START + "\n"
+            "不回这些人：" + who + "。他们的任何消息都不回；"
+            "@ 你、引用你、叫你名字也不回，直接 skip_reply，不解释、不接话。\n"
+            + BLOCK_END)
+
+
+# ---- 写群卡 ----------------------------------------------------------------
+def sync_card(gid, bot, uids, current):
+    if current is None:
+        log("card not found group=%s" % gid)
+        return False
+    old = current.get("extra_prompt") or ""
+    rest = BLOCK_RE.sub("", old).strip()
+    want = (rest + "\n\n" + block_text(uids)).strip() if uids else rest
+    if want == old:
+        return True
+    values = {"extra_prompt": want if want else None}
+    card = {"kind": "group", "bot": bot, "id": gid}
+    answer, err = call_im("cards.save_one", {"card": card, "values": values})
+    saved = bool(isinstance(answer, dict) and answer.get("saved"))
+    if saved:
+        log("card updated group=%s people=%d" % (gid, len(uids)))
+    else:
+        log("card save failed group=%s: %s" % (gid, json.dumps(answer or err, ensure_ascii=False)[:160]))
+    return saved
+
+
+def sync_all():
+    if cfg("enabled") is False:
+        table = {}
+    else:
+        table = parse_people()
+    answer, err = call_im("cards.get", {})
+    if err:
+        log("cards.get failed: %s" % json.dumps(err, ensure_ascii=False)[:160])
+        return
+    cards = (answer or {}).get("cards") or {}
+    for card in cards.get("groups") or []:
+        gid = card.get("id")
+        bot = card.get("bot")
+        if gid is None or bot is None:
+            continue
+        try:
+            uids = people_of(table, gid) if cfg("enabled") is not False else set()
+            sync_card(gid, bot, uids, card.get("set") or {})
+        except Exception as exc:  # noqa: BLE001
+            log("sync failed group=%s: %r" % (gid, exc))
+
+
+# ---- 兜底撤回 --------------------------------------------------------------
+def fetch_after(last_id):
+    con = sqlite3.connect("file:%s?mode=ro" % DB_PATH, uri=True, timeout=5)
+    con.row_factory = sqlite3.Row
+    try:
+        if last_id is None:
+            row = con.execute("SELECT COALESCE(MAX(id), 0) AS m FROM messages").fetchone()
+            return [], int(row["m"])
+        rows = con.execute(
+            "SELECT id, venue, msg, sender, at, mine, text FROM messages WHERE id > ? "
+            "ORDER BY id ASC LIMIT 300", (int(last_id),)).fetchall()
+        return rows, None
+    finally:
+        con.close()
+
+
+def watch_loop():
+    while True:
+        try:
+            if STATE["last_id"] is None:
+                _, top = fetch_after(None)
+                STATE["last_id"] = top
+            rows, _ = fetch_after(STATE["last_id"])
+            if not rows:
+                time.sleep(1.2)
+                continue
+            table = parse_people()
+            for row in rows:
+                STATE["last_id"] = int(row["id"])
+                venue = row["venue"] or ""
+                parts = venue.split(":")
+                if len(parts) < 4 or parts[2] != "group":
+                    continue
+                platform, bot, gid = parts[0], parts[1], parts[3]
+                sender = row["sender"] or ""
+                uid = sender.split(":", 1)[1] if ":" in sender else sender
+                at = int(row["at"] or 0)
+                if row["mine"]:
+                    if cfg("enabled") is False or cfg("recall_replies") is False:
+                        continue
+                    mark = STATE["last_user"].get(venue)
+                    if not mark:
+                        continue
+                    window = int(cfg("window_seconds") or 20) * 1000
+                    if at - mark["at"] > window:
+                        continue
+                    if mark["uid"] not in people_of(table, gid):
+                        continue
+                    # 群管自己的警告别撤
+                    if any(word in (row["text"] or "") for word in ("违规", "禁言", "警告", "撤回")):
+                        continue
+                    if recall(platform, gid, row["msg"]):
+                        with _LOCK:
+                            STATE["recent"].append({"at": int(time.time()),
+                                                    "group": gid, "kind": "recalled",
+                                                    "msg": str(row["msg"]), "who": mark["uid"]})
+                            STATE["recent"] = STATE["recent"][-50:]
+                        log("reply recalled group=%s msg=%s who=%s" % (gid, row["msg"], mark["uid"]))
+                else:
+                    STATE["last_user"][venue] = {"uid": uid, "at": at, "msg": str(row["msg"])}
+            save_state()
+        except sqlite3.Error as exc:
+            log("records not read: %r" % (exc,))
+            time.sleep(3)
+        except Exception as exc:  # noqa: BLE001
+            log("watch failed: %r" % (exc,))
+            time.sleep(3)
+
+
+def save_state():
+    try:
+        with _LOCK:
+            data = {"last_id": STATE["last_id"], "recent": STATE["recent"][-50:]}
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(data, f, ensure_ascii=False)
+        os.replace(tmp, STATE_FILE)
+    except OSError as exc:
+        log("state not saved: %r" % (exc,))
+
+
+# ---- 主循环 ----------------------------------------------------------------
+def dispatch(m):
+    rid = m.get("id")
+    meth = m.get("method")
+    params = m.get("params") or {}
+    if rid == "hello":
+        if "error" in m:
+            log("hello refused: %s" % json.dumps(m.get("error"), ensure_ascii=False))
+            os._exit(1)
+        config = (m.get("result") or {}).get("config")
+        if isinstance(config, dict):
+            SETTINGS.update(config)
+        log("start enabled=%s people=%s recall_replies=%s window=%s"
+            % (cfg("enabled"), cfg("people"), cfg("recall_replies"), cfg("window_seconds")))
+        threading.Thread(target=lambda: (time.sleep(1.0), sync_all()), daemon=True).start()
+        threading.Thread(target=watch_loop, daemon=True).start()
+        return
+    if meth == "extension.config":
+        keys = params.get("keys") or {}
+        if isinstance(keys, dict):
+            for k, v in keys.items():
+                if v is None:
+                    SETTINGS.pop(k, None)
+                else:
+                    SETTINGS[k] = v
+        threading.Thread(target=lambda: (time.sleep(0.3), sync_all()), daemon=True).start()
+        return
+    if meth == "widget.watch":
+        return
+    if meth in ("method.call", "tool.call"):
+        send({"jsonrpc": "2.0", "id": rid,
+              "error": {"code": -32601, "message": "no such method here"}})
+
+
+def serve():
+    try:
+        with open(STATE_FILE) as f:
+            data = json.load(f)
+        STATE["last_id"] = data.get("last_id")
+        STATE["recent"] = data.get("recent") or []
+    except (OSError, ValueError):
+        pass
+    send({"jsonrpc": "2.0", "id": "hello", "method": "hello",
+          "params": {"protocol": [1, 1], "head": {"kind": PKG, "version": VERSION}}})
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            m = json.loads(line)
+        except ValueError:
+            continue
+        rid = m.get("id")
+        if rid == "hello":
+            threading.Thread(target=dispatch, args=(m,), daemon=True).start()
+            continue
+        if rid is not None and ("result" in m or "error" in m) and not m.get("method"):
+            with _reply_cond:
+                _replies[rid] = m
+                _reply_cond.notify_all()
+            continue
+        threading.Thread(target=dispatch, args=(m,), daemon=True).start()
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    try:
+        serve()
+    except Exception:  # noqa: BLE001
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        raise SystemExit(1)

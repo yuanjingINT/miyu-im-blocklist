@@ -1,0 +1,55 @@
+[package]
+protocol = [1, 1]
+version = "0.1.0"
+miyu = "2026.12.0"
+name = { zh = "回复黑名单", en = "Reply blocklist" }
+summary = { zh = "名单上的人，群里不回：写进群卡的额外提示词，机器人要是回了也撤回", en = "Blacklisted people get no reply in the group: a rule in the group card, and any reply that slips out is recalled" }
+author = "yuanjingINT"
+license = "MIT"
+icon = "user-x"
+
+[depends]
+packages = ["im"]
+
+[command]
+name = "blocklist"
+program = "miyu-blocklist"
+about = { zh = "回复黑名单", en = "Reply blocklist" }
+
+[process]
+args = ["serve"]
+start = "always"
+# packages.call：读、写 im 的群卡（cards.get / cards.save_one），撤回机器人的回复（chat.action）
+capabilities = ["packages.call"]
+
+[settings.enabled]
+type = "bool"
+default = true
+applies = "now"
+name = { zh = "开启黑名单", en = "Blocklist on" }
+description = { zh = "开启后，名单上的人在本群不被回复；关掉就把写进群卡的规则撤掉。", en = "When on, listed people get no reply in the group; turning it off removes the rule from the group card." }
+
+[settings.people]
+type = "list"
+element = "text"
+max = 128
+default = ["994368752:3278183260"]
+applies = "now"
+name = { zh = "名单", en = "List" }
+description = { zh = "一条一个，写成 群号:QQ号 只在这个群生效，只写 QQ号 是每个群都生效。", en = "One per line: group:QQ for one group, or just QQ for every group." }
+
+[settings.recall_replies]
+type = "bool"
+default = true
+applies = "now"
+name = { zh = "回了也撤回", en = "Recall replies too" }
+description = { zh = "开启后，机器人要是还是回了名单上的人，几秒内把这条回复撤回。", en = "When on, a reply that slips out to a listed person is recalled within seconds." }
+
+[settings.window_seconds]
+type = "int"
+min = 5
+max = 600
+default = 20
+applies = "now"
+name = { zh = "算作回复的窗口（秒）", en = "Reply window (seconds)" }
+description = { zh = "名单上的人说话后这么多秒以内，机器人发的消息当成对他的回复、撤回。", en = "A bot message within this many seconds after a listed person speaks counts as a reply and is recalled." }
